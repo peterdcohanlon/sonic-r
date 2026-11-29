@@ -1,10 +1,12 @@
 # How the Dreamcast music pause works
 
-When the game is paused, the music stops. When it's resumed, the music carries
-on from **the exact sample it stopped on**. On the desktop builds that's one
-call to SDL_mixer (`Mix_PauseMusic` / `Mix_ResumeMusic`). On the Dreamcast it
-takes more work, because KallistiOS has no way to pause a music stream. This
-document explains exactly how it's done.
+When the game is paused, the music stops dead and stays stopped for as long as
+the game is paused. When it's resumed, the music carries on from **the exact
+sample it stopped on**, decoded exactly as it would have been without the
+pause. On the desktop builds that's one call to SDL_mixer (`Mix_PauseMusic` /
+`Mix_ResumeMusic`). On the Dreamcast it takes real work, because KallistiOS has
+no way to pause a music stream, and the sound chip can't save its decoder
+state. This document explains exactly how it's done.
 
 Files involved:
 
@@ -14,245 +16,153 @@ Files involved:
 | `source/dc/src/music_dc.c` | `PauseCD()` / `ResumeCD()`, and keeps a paused track counted as "still playing" |
 | `source/dc/src/sndwav.c` | `.adp` music backend (decoded by the sound chip) |
 | `source/dc/src/sndadx.c` | `.adx` music backend (decoded by the SH4 CPU) |
-| `source/dc/src/snd_resume.c` / `.h` | The exact-resume logic shared by both backends |
+| `source/dc/src/snd_resume.c` / `.h` | Exact position and decoder-state restore, shared by both backends |
 
 ---
 
-## 1. Why KOS can't simply pause
+## 1. What KOS gives us
 
-Music is streamed with KOS's `snd_stream` API (`kernel/arch/dreamcast/sound/snd_stream.c`).
-It works like this:
+Music is streamed with KOS's `snd_stream` API (`kernel/arch/dreamcast/sound/snd_stream.c`):
 
-- **The ring.** Each audio channel (left and right) gets a fixed-size **ring buffer** in
-  the sound chip's memory (the AICA's RAM). The AICA plays the ring in a loop,
-  start to end, then wraps around.
-- **Prefill.** `snd_stream_start()` fills the whole ring from our data callback, sets
-  its write position to 0, and starts the AICA channels at position 0.
-- **Refilling.** `snd_stream_poll()`, called by our audio thread every 20 ms, reads where the
-  AICA is currently playing and asks our callback for more data to fill the
-  space between its **write position** and the **play position**. So the ring
-  is kept nearly full: almost everything in it is data that has been handed
-  over but **not played yet**.
-- **Stopping.** `snd_stream_stop()` just halts the AICA channels. There is no "pause",
-  and on the next `snd_stream_start()` the ring is prefilled again from the
-  callback, overwriting it.
+- **The ring.** Each audio channel (left and right) gets a fixed-size ring buffer in the
+  sound chip's memory (the AICA's RAM), which the chip plays in a loop. In both
+  backends the ring holds 16,384 samples per channel, about **0.37 s**.
+- **Refilling.** Our audio thread calls `snd_stream_poll()` every 20 ms. It reads where the
+  chip is playing and tops the ring up from our data callback, so the ring is
+  kept nearly full of music that hasn't been heard yet.
+- **Start and stop.** `snd_stream_start()` fills the whole ring from the callback and starts
+  the chip's channels at the beginning of it. `snd_stream_stop()` halts them.
+  There is no pause, and the chip has no pause either. KOS's sound driver can
+  only start, stop, and change the volume, pan or rate of a channel.
 
-So the old pause (stop, then start) threw away everything that was queued in
-the ring but hadn't been heard. The music jumped forward by up to a full ring:
+So a pause has to be a real stop, and a resume has to be a restart. Two
+problems have to be solved for that restart to sound like nothing happened.
 
-| Backend | Ring size per channel | Samples per channel | Time at 44.1 kHz |
-|---|---|---|---|
-| `.adp` (4-bit ADPCM) | 8,192 bytes | 16,384 | ~0.37 s |
-| `.adx` (decoded to 16-bit PCM) | 32,768 bytes | 16,384 | ~0.37 s |
+## 2. Problem one: the position
 
-That ~0.37 s is the jump you'd hear on every resume.
+Stopping throws away everything queued in the ring, which is up to 0.37 s of
+music that hasn't been heard yet. Restarting from the file would skip it.
 
-## 2. The idea
+**Solution: keep a copy and replay it.** `snd_resume.c` keeps a history of the
+song data handed to KOS. When a pause is requested it reads the chip's current
+play position, works out exactly which sample was playing, and on resume feeds
+the unheard part again from the history before carrying on with the file.
 
-If we know **which sample was playing** at the moment of the pause, and we've
-kept a copy of **everything we've handed to KOS**, then on resume we can hand
-KOS the unheard part again, before carrying on with new data. The AICA restarts
-on exactly the sample it stopped at.
+- **Play position:** `snd_get_pos(channel)` reads the chip's play position. KOS doesn't say
+  which channel a stream got, but `snd_stream_alloc()` takes the lowest free
+  one with `snd_sfx_chn_alloc()`, so `SndResume_Init()` claims and frees one
+  just before the stream is allocated to learn which.
+- **Write position:** KOS keeps this private, but it follows from what we've delivered: the
+  ring is prefilled whole, then topped up strictly in order, so
+  `write = samples delivered since start mod ring size`.
+- **Unheard music:** `(write − play) mod ring` is what was queued but not heard; subtracting it
+  from the delivered count gives the absolute sample that was playing.
+- **No locks:** the pause request itself takes no lock. The VMU save code calls `PauseCD()`
+  while holding the file I/O lock, and the audio thread can hold the stream
+  lock while waiting for that same file lock, so locking here could deadlock.
+  The request just records the position, and the audio thread does the stop.
 
-That needs three things:
+This is all that's needed for `.adx`: the CPU decodes it into plain PCM, which
+has no hidden state, so replaying the bytes reproduces the audio exactly.
 
-1. A **history** of the bytes the callback has delivered.
-2. The **play position** at the moment of the pause.
-3. The **write position**, so we know how much of the ring was unplayed.
+## 3. Problem two: the decoder state (`.adp`)
 
-## 3. The history
+`.adp` is Yamaha ADPCM, decoded by the sound chip itself. ADPCM doesn't store
+samples. Each 4-bit code tells the decoder how far to move from where it is,
+and the decoder keeps a running **state** per channel:
 
-`snd_resume_t` holds a circular history buffer, sized to **two full stereo
-rings** (32 KB for `.adp`, 128 KB for `.adx`):
+- **Signal:** the current output value, which decays by 254/256 every sample.
+- **Step size:** how big a move each code means, scaled up or down by every code and
+  clamped between 127 and 24,576.
 
-- **`SndResume_Record()`** copies every freshly read or decoded block into the history
-  as the callback produces it.
-- **`SndResume_Take()`** serves bytes back out of the history when there's a replay
-  pending.
-- **`behind`** counts how many bytes are waiting to be replayed.
-
-The callback in each backend now goes:
-
-```
-1. Take() as much pending replay as fits in this request
-2. if that wasn't enough: read/decode the rest from the file as before,
-   and Record() the new bytes into the history
-3. Delivered() the total, so we keep count of what KOS has received
-```
-
-Replayed bytes are **not** recorded a second time, so the history always holds
-the music in order, and "go back N bytes" means exactly N bytes back in the
-song.
-
-The history is twice the size a single pause needs. That way, if you pause
-again before an earlier replay has finished, the second rewind still fits.
-
-## 4. Where is the sound chip playing?
-
-KOS exposes `snd_get_pos(channel)`, which reads the AICA's current play
-position for a channel (in samples, within the ring). But it needs the
-**channel number**, and KOS doesn't say which channel a stream got.
-
-`snd_stream_alloc()` takes its first channel with `snd_sfx_chn_alloc()`, which
-always returns the **lowest free channel**. So, right before the stream is
-allocated, `SndResume_Init()` claims a channel and immediately frees it again.
-Nothing allocates in between, so that's the channel the stream is about to
-get. Sound effects don't take channels this way (they pick from the unreserved
-ones), so the answer holds for the life of the stream.
-
-## 5. Where is KOS writing?
-
-KOS keeps its write position (`last_write_pos`) private, but it can be worked
-out exactly from what we've delivered:
-
-- After `snd_stream_start()` the ring has been prefilled whole and the write
-  position is 0.
-- Every refill writes strictly in order, advancing the write position by
-  exactly the number of samples we delivered.
-
-So `SndResume_Delivered()` keeps a count of **samples per channel delivered
-since the last start** (`written`), and:
+The arithmetic is the same as `ymz_step()` / `adpcm2pcm()` in KOS's
+`utils/wav2adpcm/wav2adpcm.c`:
 
 ```
-write position = written mod ring_samples
+signal = signal × 254/256
+signal += ± (1 + 2·m) × step / 8          (m = code bits 0-2, sign = bit 3)
+step    = step × {230,230,230,230,307,409,512,614}[m] / 256,  clamped 127..24576
 ```
 
-Converting bytes to samples per channel:
+That state exists only inside the chip, and **starting a channel resets it**
+to signal 0, step 127. Restart in the middle of a song and the chip decodes the
+following codes with the wrong step size, so the music comes out at the wrong
+level, muffled and distorted, with left and right wrong in different ways. The
+step size never corrects itself, so it can stay wrong until the music happens
+to pass through a stretch quiet enough to pin it at the minimum. (An earlier
+version of this feature restored the position exactly but not this state,
+and pausing made the music muffled.)
 
-- **ADPCM** (4-bit): 1 byte per channel = 2 samples. In stereo, each delivered byte
-  holds one left and one right sample (KOS splits them by nibble), so
-  `samples per channel = bytes delivered`.
-- **PCM16**: 2 bytes per sample, so in stereo `samples per channel = bytes / 4`.
+The state can't be written to the chip directly. But it can be **steered**.
 
-## 6. The pause: `SndResume_MarkPause()`
+## 4. The fix: walk the chip's decoder back to where it was
 
-When the game pauses, `PauseCD()` → `wav_pause()` → `SndResume_MarkPause()`:
+**Bookkeeping.** As each new chunk of `.adp` goes to the chip, the CPU tracks
+just the step size through it (34 SH4 instructions per stereo sample, under 1%
+of the CPU) and saves it at the start of every chunk as a checkpoint. This
+decodes no audio; the chip still decodes every sample it plays.
 
-```
-play     = snd_get_pos(ch0)                       // AICA play position (in the ring)
-written  = samples delivered since start
-write    = written mod ring_samples               // KOS write position
-unplayed = (write − play) mod ring_samples        // queued but not heard
-if unplayed == 0: unplayed = ring_samples         // write == play means "full", not "empty"
-pause_at = written − unplayed                     // absolute sample that was playing
-```
+The signal doesn't need tracking: because the decoder decays it by 254/256
+every sample, its value depends only on the last couple of thousand codes. So
+when a resume needs the exact state at some sample, it starts from a
+checkpoint at least 2,048 samples earlier (exact step, signal guessed as 0)
+and decodes forward through the history. The step is exact throughout, and by
+the time it arrives, the wrong starting signal has decayed away completely.
 
-`pause_at` is the key number. It's the position in the song, counted from the
-stream's start, of the sample that was coming out of the speaker at that
-instant.
+**Steering the step size.** The step size moves only by those fixed factors,
+regardless of the music, so where it can go from 127 is a fixed map. A
+breadth-first search over all 24,450 step values (built when resuming, a few
+milliseconds while still on the pause menu, then freed) gives the
+shortest sequence of code sizes from 127 to any step. Every step a track
+actually reaches was reached from 127 that way, so the target is always on
+the map. On real tracks the path is 2 to 8 codes long.
 
-The order of the two reads matters. The play position is read **first**. If a
-refill sneaks in before `written` is read, it only adds data *ahead* of the
-play head. That raises `write` and `unplayed` by the same amount, so `pause_at`
-comes out the same.
+**Steering the signal.** Within each step of the path, the code's sign (and,
+for the small codes, its exact size 0 to 3) doesn't affect the step size, so
+it's chosen to bring the signal as close as possible to its target. A few
+dozen extra codes at the starting step give it time to get there.
 
-### Why the pause call takes no lock
+**Resuming.** When the music resumes:
 
-This was the subtle part, and an independent review confirmed the reasoning.
+1. The restart begins **1,024 samples (23 ms) before the pause point**, music that was
+   already heard before the pause.
+2. In front of that goes a short prefix of computed codes, 34 to 40 samples on
+   real tracks, that walks the chip's decoder from its reset state to the
+   exact state at the start of that pre-roll: the step size exactly right,
+   the signal very close.
+3. The stream is held at **volume 0** through the prefix and the pre-roll. Any
+   tiny remaining signal error decays away unheard, since the decoder's
+   254/256 decay shrinks it to almost nothing over 1,024 samples.
+4. The audio thread watches the chip's play position and **unmutes it as it
+   reaches the paused sample**.
 
-- The VMU save code (`save_vmu.c`) calls `PauseCD()` **while holding `io_lock`**,
-  the global file I/O lock, to keep the music quiet while it uses the maple bus.
-- Meanwhile, the audio thread holds the stream mutex while it runs the refill
-  callback, and that callback reads the music file, which takes `io_lock`.
+From there the chip is decoding the original song data from the original
+state. The music continues as if it had never stopped.
 
-If the pause took the stream mutex, a save could deadlock the game: the
-main thread would hold `io_lock` and want the mutex, while the audio thread
-held the mutex and wanted `io_lock`. So `MarkPause()` only reads two values
-(a hardware register and a counter) and writes three of its own. It mutes the
-stream and hands the actual stop to the audio thread, as the original code
-did.
+## 5. Tested
 
-## 7. The stop: `SndResume_OnStopped()`
+A host test runs the real `snd_resume.c` (with stand-ins for the KOS headers)
+against `.adp` tracks encoded from the original soundtrack. It pauses at
+thousands of random points, decodes what the resume hands the chip, starting
+from the chip's reset state, and compares it with an uninterrupted decode of
+the track:
 
-On its next tick (within 20 ms) the audio thread sees the pause request, calls
-`snd_stream_stop()`, then `SndResume_OnStopped()`:
-
-```
-rewind_samples = written − pause_at     // everything delivered from the paused sample on
-rewind_bytes   = samples → bytes (all channels)
-behind         = rewind_bytes + behind  // plus any replay that was still pending
-behind         = min(behind, bytes held in history)
-```
-
-That covers what was queued at the pause **and** anything KOS topped up while
-the stop was pending (the stream was muted, but still playing for those few
-milliseconds), so none of it is lost.
-
-## 8. The resume
-
-`ResumeCD()` → `wav_play()` asks the audio thread to restart. It runs
-`SndResume_OnStart()` (resetting `written` to 0) and then `snd_stream_start()`.
-The start prefills the ring from the callback, and the callback's first job is
-to `Take()` the pending replay. So the ring begins with **the sample that was
-playing when you paused**, and the AICA starts playing from there.
-
-Two edge cases are handled:
-
-- **A very quick pause/resume:** if `ResumeCD()` arrives before the audio thread has
-  handled the stop, the thread finishes the stop and rewind first, then starts.
-- **Unmuting too early:** `wav_play()` doesn't unmute while a pause is still waiting
-  to be handled. Otherwise you'd briefly hear the old stream running past the
-  pause point before the rewind.
-
-## 9. Keeping the game from restarting the track
-
-While the game is paused, the race loop still runs `UpdateGameLogic()` every
-frame, and that keeps asking the music system "is the track still playing?"
-(`GetLogicalCDTrack()`). A stopped stream reports "not playing", so the game
-would conclude the track had ended and start it again **from the beginning**.
-
-`music_dc.c` now treats a paused track as still being the current track:
-
-- `GetLogicalCDTrack()` returns the current track while `s_paused` is set.
-- `play_track()` won't restart the current track while it's paused.
-
-## 10. A worked example (`.adp`, stereo)
-
-| | Value |
+| | Result |
 |---|---|
-| Ring | 8,192 bytes per channel = 16,384 samples |
-| Delivered since start (`written`) | 100,000 samples |
-| Write position | 100,000 mod 16,384 = **1,696** |
-| AICA play position at pause (`play`) | **4,000** |
-| Unplayed | (1,696 − 4,000) mod 16,384 = **14,080** samples (~0.32 s) |
-| `pause_at` | 100,000 − 14,080 = **85,920** |
+| Pause points (7 tracks × 1,500) | 10,500 |
+| Step size exactly restored | **10,500 / 10,500** |
+| Prefix length | 34 to 40 samples (under 1 ms) |
+| Worst difference after unmuting | 14 / 32,768 (0.04%), fading to zero |
 
-Then, before the audio thread stops the stream, one more refill delivers 2,048
-samples, so `written` = 102,048:
+## 6. What else the restart has to respect
 
-| | Value |
-|---|---|
-| Rewind | 102,048 − 85,920 = **16,128** samples |
-| In bytes (stereo ADPCM: 1 byte per sample-frame) | **16,128 bytes** |
-
-On resume, the first 16,128 bytes handed to KOS come from the history. The
-first of them is sample 85,920, the one that was playing when you paused.
-
-## 11. What "exact" means for each format
-
-- **`.adx` (PCM16):** exact to the sample. The CPU has already decoded the audio, so
-  replaying the bytes reproduces the waveform precisely.
-- **`.adp` (ADPCM):** the right data, resumed at the right sample. However, the AICA
-  decodes ADPCM in hardware and resets its decoder state when a channel starts,
-  so resuming in the middle of a stream can cause a tiny click. That was
-  equally true of the old stop/start (and of the existing pause around slow
-  disc loads); it's a property of the hardware decoder, not of this change.
-
-## 12. Side benefits
-
-The same `PauseCD()` / `ResumeCD()` pair was already used in two places: around
-big loads on slow media (burned CD-Rs), and around VMU access. Both now resume
-without skipping ahead too.
-
-There's also a smaller win. When the VMU code resumes the music while still
-holding `io_lock`, the restart's prefill is now served mostly from the history
-instead of the file. So it no longer waits on `io_lock` for the full 2.5 s
-timeout that `wav_play()` allows.
-
-## 13. Testing
-
-- **Real Dreamcast with GDEMU:** pause and resume mid-race, with both `.adx` and `.adp` music.
-- **Flycast:** `.adx` music, pause and resume.
-- **Review:** an independent review checked the position arithmetic against KOS's
-  `snd_stream.c` fill and poll code, the ADPCM stereo layout in
-  `snd_pcm_split.s`, and `snd_sfx_chn_alloc()`.
+- **The game restarting the track.** While paused, the race loop still asks the music system every frame
+  whether the track is playing (`GetLogicalCDTrack()`). `music_dc.c` treats a
+  paused track as still current, so the game never decides the track has
+  ended and starts it again from the beginning.
+- **A quick pause and resume.** If the resume arrives before the audio thread has handled the stop, the
+  thread finishes the stop first, then restarts. `wav_play()` doesn't unmute
+  while a pause is still pending.
+- **Saves and slow loads.** `PauseCD()` / `ResumeCD()` were already used around VMU access and big
+  loads on slow media. Those pauses use the same mechanism, so the music no
+  longer skips or garbles after a save either.

@@ -92,6 +92,11 @@ static void stream_volume(int vol, const char *who)
     }
 }
 
+static void resume_volume(int vol)
+{
+    stream_volume(vol, "resume");
+}
+
 static void stream_stop(const char *who)
 {
     if (stream_live(who)) {
@@ -325,6 +330,9 @@ static void *sndadx_thread(void *param)
             SndResume_OnStart(&s_resume, 16, (int)stream.channels);
             snd_stream_start(stream.shnd, stream.sample_rate,
                              stream.channels - 1);
+            /* No-op for PCM (no decoder state to restore); kept so both
+             * backends restart the same way. */
+            SndResume_HoldMutedUntilPausePoint(&s_resume, resume_volume);
             stream_volume(stream.vol, __func__);
             stream.status = SNDDEC_STATUS_STREAMING;
             break;

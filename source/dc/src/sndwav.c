@@ -101,6 +101,11 @@ static void stream_volume(int vol, const char *who)
     }
 }
 
+static void resume_volume(int vol)
+{
+    stream_volume(vol, "resume");
+}
+
 static void stream_stop(const char *who)
 {
     if (stream_live(who)) {
@@ -419,6 +424,9 @@ static void *sndwav_thread(void *param)
             SndResume_OnStart(&s_resume, 4, (int)stream.channels);
             snd_stream_start_adpcm(stream.shnd, stream.sample_rate,
                                    stream.channels - 1);
+            /* Resuming from a pause: the decoder-restoring prefix and the
+             * pre-roll play muted, up to the paused sample (snd_resume.h). */
+            SndResume_HoldMutedUntilPausePoint(&s_resume, resume_volume);
             stream_volume(stream.vol, __func__);
             stream.status = SNDDEC_STATUS_STREAMING;
             break;
