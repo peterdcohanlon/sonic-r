@@ -37,6 +37,11 @@ void IGR_Poll(void);
 /* 1 if any controller holds A+B+X+Y+START, or a keyboard holds Ctrl+Alt+Del. */
 int IGR_ComboHeld(void);
 
+/* 1 while the buttons of the combo that triggered a reset are still held.
+ * The platform input code reports no input during that time, so the title
+ * screen doesn't read them as fresh presses. */
+int IGR_InputHeldOff(void);
+
 /* Leave to the Boot ROM menu (or back to dcload when running under it).
  * Stops audio and networking first. Does not return. */
 void IGR_ExitToBios(void);

@@ -595,6 +595,11 @@ void platform_pump_events(void)
      * disc-lid watch. See igr_dc.c. */
     IGR_Poll();
 
+    /* Keys still held from the combo that triggered a reset don't count. */
+    if (IGR_InputHeldOff()) {
+        memset(s_keystate, 0, sizeof(s_keystate));
+    }
+
 #if ALLOW_FRAME_DUMP
     maple_device_t *cont = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);
     if (cont) {
@@ -658,6 +663,9 @@ int platform_init_gamepads(void)
 unsigned int platform_menu_buttons(void)
 {
     unsigned int m = 0;
+    if (IGR_InputHeldOff()) {
+        return 0;               /* still holding the reset combo */
+    }
     for (int s = 0; s < MAX_GAMEPADS; s++) {
         maple_device_t *cont = maple_enum_type(s, MAPLE_FUNC_CONTROLLER);
         if (!cont) continue;
@@ -684,6 +692,7 @@ int platform_poll_gamepads(unsigned short *joySlotState, int maxSlots)
         maxSlots = MAX_GAMEPADS;
     }
     int found = 0;
+    int heldOff = IGR_InputHeldOff();
 
     for (int s = 0; s < maxSlots; s++) {
         joySlotState[s] = 0;
@@ -758,6 +767,12 @@ int platform_poll_gamepads(unsigned short *joySlotState, int maxSlots)
         }
         for (int b = DC_BUTTONS_PER_PAD; b < JOY_BUTTONS_PER_SLOT; b++) {
             pressBase[b] = 0x00;
+        }
+
+        /* Still holding the reset combo: report the pad, but nothing pressed. */
+        if (heldOff) {
+            memset(pressBase, 0, JOY_BUTTONS_PER_SLOT);
+            bits = 0;
         }
 
         joySlotState[s] = bits;

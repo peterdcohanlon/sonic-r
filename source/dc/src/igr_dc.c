@@ -99,31 +99,38 @@ int IGR_ComboHeld(void)
     return pad_combo_held() || kbd_combo_held();
 }
 
-/* Combo buttons still held as the title comes back up would be read as fresh
- * presses: START skips past it, A+B starts the attract demo. Wait for every
- * one of them to be released first. */
-static void wait_for_release(void)
+/* After a reset the player is usually still holding the combo. Like Sonic
+ * Adventure, the reset happens at once and the title screen then ignores the
+ * controller until every combo button is let go: otherwise START would skip
+ * past the title, A+B would start the attract demo, and the combo itself,
+ * seen again on the title screen, would leave to the BIOS. */
+static volatile int s_inputHeldOff = 0;
+
+static int combo_buttons_down(void)
 {
-    for (;;) {
-        int held = 0;
-        maple_device_t *dev;
-        for (int i = 0; (dev = maple_enum_type(i, MAPLE_FUNC_CONTROLLER)) != NULL; i++) {
-            cont_state_t *cs = (cont_state_t *)maple_dev_status(dev);
-            if (cs && (cs->buttons & IGR_PAD_COMBO)) {
-                held = 1;
-            }
+    maple_device_t *dev;
+    for (int i = 0; (dev = maple_enum_type(i, MAPLE_FUNC_CONTROLLER)) != NULL; i++) {
+        cont_state_t *cs = (cont_state_t *)maple_dev_status(dev);
+        if (cs && (cs->buttons & IGR_PAD_COMBO)) {
+            return 1;
         }
-        for (int i = 0; (dev = maple_enum_type(i, MAPLE_FUNC_KEYBOARD)) != NULL; i++) {
-            kbd_state_t *ks = (kbd_state_t *)maple_dev_status(dev);
-            if (ks && ks->key_states[KBD_KEY_DEL].is_down) {
-                held = 1;
-            }
-        }
-        if (!held) {
-            return;
-        }
-        thd_sleep(16);
     }
+    for (int i = 0; (dev = maple_enum_type(i, MAPLE_FUNC_KEYBOARD)) != NULL; i++) {
+        kbd_state_t *ks = (kbd_state_t *)maple_dev_status(dev);
+        if (ks && (ks->key_states[KBD_KEY_DEL].is_down ||
+                   (ks->last_modifiers.raw & (KBD_MOD_CTRL | KBD_MOD_ALT)))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int IGR_InputHeldOff(void)
+{
+    if (s_inputHeldOff && !combo_buttons_down()) {
+        s_inputHeldOff = 0;
+    }
+    return s_inputHeldOff;
 }
 
 void IGR_ExitToBios(void)
@@ -147,7 +154,7 @@ static void reset_to_title(void)
     StopCD();
     StopAmbientSounds();    /* looping SFX hold their channels; SFX_StopAll skips those */
     SFX_StopAll();
-    wait_for_release();
+    s_inputHeldOff = 1;     /* title ignores the pad until the combo is let go */
     longjmp(g_igrJmpBuf, 1);
 }
 
@@ -181,6 +188,11 @@ void IGR_Poll(void)
 {
     if (lid_opened()) {
         IGR_ExitToBios();
+    }
+
+    /* Still holding the combo from the last reset: not a new one. */
+    if (IGR_InputHeldOff()) {
+        return;
     }
 
     if (!IGR_ComboHeld()) {
