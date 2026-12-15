@@ -45,8 +45,9 @@ static int s_inTitleLoop = 1;     /* boot starts in the title loop */
  * session started with the lid already open does not bounce straight to the
  * BIOS. */
 #define LID_POLL_MS 500
-static uint64_t s_lidNextPollMs = 0;
 static int s_lidSeenClosed = 0;
+static volatile int s_lidOpen = 0;
+static volatile int s_lidThreadRun = 0;
 
 void IGR_SetJumpReady(void)
 {
@@ -136,7 +137,9 @@ int IGR_InputHeldOff(void)
 void IGR_ExitToBios(void)
 {
     /* Quiet the hardware before KOS shuts down: no music stream thread
-     * reading the disc, no SFX voices, no network receive thread. */
+     * reading the disc, no SFX voices, no network receive thread, no lid
+     * watch starting another drive query. */
+    s_lidThreadRun = 0;
     StopCD();
     SFX_StopAll();
     CloseDirectPlaySession();
@@ -160,28 +163,49 @@ static void reset_to_title(void)
 
 /* Disc lid opened -> Boot ROM menu within 10 seconds (4.2.1). Retail-boot
  * behaviour only: under dcload the drive is not where the program came from,
- * so the lid is left alone, as with any other dcload program. */
+ * so the lid is left alone, as with any other dcload program.
+ *
+ * The status query runs on its own thread, never the game's. KOS holds the
+ * drive lock (_g1_ata_sem) for the whole of every disc command, seek
+ * included, so cdrom_get_status() waits out any music-stream read in
+ * progress: about a millisecond on an ODE, but over 100 ms on a burned
+ * CD-R, which on the main thread would hitch the game. This thread can wait
+ * as long as it needs; the main thread only reads the flag it sets. */
+static void *lid_thread(void *param)
+{
+    (void)param;
+    while (s_lidThreadRun) {
+        int status = 0;
+        if (cdrom_get_status(&status, NULL) == ERR_OK) {
+            if (status == CD_STATUS_OPEN) {
+                if (s_lidSeenClosed) {
+                    s_lidOpen = 1;
+                }
+            }
+            else {
+                s_lidSeenClosed = 1;
+            }
+        }
+        thd_sleep(LID_POLL_MS);
+    }
+    return NULL;
+}
+
 static int lid_opened(void)
 {
+    static int started = 0;
+
     if (dcload_type != DCLOAD_TYPE_NONE) {
         return 0;
     }
-
-    uint64_t now = timer_ms_gettime64();
-    if (now < s_lidNextPollMs) {
-        return 0;
+    if (!started) {
+        started = 1;
+        s_lidThreadRun = 1;
+        if (thd_create(1, lid_thread, NULL) == NULL) {
+            s_lidThreadRun = 0;         /* no thread: no lid watch */
+        }
     }
-    s_lidNextPollMs = now + LID_POLL_MS;
-
-    int status = 0;
-    if (cdrom_get_status(&status, NULL) != ERR_OK) {
-        return 0;
-    }
-    if (status == CD_STATUS_OPEN) {
-        return s_lidSeenClosed;
-    }
-    s_lidSeenClosed = 1;
-    return 0;
+    return s_lidOpen;
 }
 
 void IGR_Poll(void)
